@@ -35,6 +35,14 @@ subscribed_instances:
 #   "user@example.social":
 #     limit: 5
 
+# Post new articles from RSS/Atom feeds as the bot account. Each feed is
+# checked every 10 minutes by default. interval is in minutes and limit is
+# the maximum number of new articles to post per check (default 5).
+# rss_feeds:
+#   "https://example.com/feed.xml":
+#     interval: 10
+#     limit: 5
+
 # Post the top ten trending tags once a day, top tag first.
 # time is in 24h format, timezone defaults to UTC. The tags come from the
 # subscribed instances unless you list instances here. exclude removes tags

@@ -1,10 +1,13 @@
 import hashlib
 import json
 import logging
-import os.path
+import os
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin
 
+import feedparser
+import requests
 import schedule
 from mastodon import Mastodon
 
@@ -19,6 +22,9 @@ TAGS_STATE_PATH = "secrets/trending_tags.json"
 # The daily post may be up to this late, e.g. when a boost run is in progress
 TAGS_POST_WINDOW = timedelta(hours=1)
 TAGS_POST_SIZE = 10
+# Remembers article GUIDs and links already posted from RSS feeds
+RSS_STATE_PATH = "secrets/rss_feeds.json"
+RSS_FETCH_TIMEOUT = 30
 
 
 class Hype:
@@ -238,6 +244,131 @@ class Hype:
                 return True
         return False
 
+    def fetch_rss_entries(self, url: str) -> list:
+        """Fetch and parse an RSS or Atom feed without blocking indefinitely."""
+        with requests.get(
+            url, headers={"User-Agent": "hype RSS reader"}, timeout=RSS_FETCH_TIMEOUT
+        ) as response:
+            response.raise_for_status()
+            payload = response.content
+        parsed = feedparser.parse(payload)
+        if parsed.bozo:
+            if not parsed.entries:
+                raise ValueError(f"Could not parse feed: {parsed.bozo_exception}")
+            self.log.warning(f"RSS {url}: parser warning - {parsed.bozo_exception}")
+        return parsed.entries
+
+    def rss_seen(self) -> set:
+        """Return the persistent set of article identities already posted."""
+        if not hasattr(self, "_rss_seen"):
+            state = self.load_state(RSS_STATE_PATH)
+            seen = state.get("seen", [])
+            self._rss_seen = (
+                {item for item in seen if isinstance(item, str)}
+                if isinstance(seen, list)
+                else set()
+            )
+        return self._rss_seen
+
+    def save_rss_state(self) -> bool:
+        """Atomically save RSS identities, retaining the old file on failure."""
+        path = RSS_STATE_PATH
+        temporary_path = f"{path}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(temporary_path, "w") as state_file:
+                json.dump({"seen": sorted(self.rss_seen())}, state_file)
+            os.replace(temporary_path, path)
+        except OSError as e:
+            self.log.error(f"Could not save RSS state to {path} - {e}")
+            return False
+        return True
+
+    @staticmethod
+    def rss_article_keys(entry: dict, feed_url: str) -> set:
+        """Build stable aliases so the same GUID or link is never reposted."""
+        keys = set()
+        for field in ("id", "guid"):
+            value = str(entry.get(field) or "").strip()
+            if value:
+                # RSS GUIDs are only unique within their own feed.
+                keys.add(f"guid:{feed_url}:{value}")
+        link = str(entry.get("link") or "").strip()
+        if link:
+            keys.add(f"link:{urljoin(feed_url, link)}")
+        if not keys:
+            # Some feeds omit both GUID and link. Prefer the publication date
+            # over mutable summary/update fields for a stable fallback identity.
+            identity = "\0".join(
+                (
+                    str(entry.get("title") or ""),
+                    str(entry.get("published") or entry.get("updated") or ""),
+                )
+            )
+            if identity.strip("\0"):
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+                keys.add(f"hash:{feed_url}:{digest}")
+        return keys
+
+    @staticmethod
+    def build_rss_post(entry: dict, feed_url: str) -> str:
+        """Format an article as a public status owned by the bot account."""
+        title = str(entry.get("title") or "").strip()
+        link = str(entry.get("link") or "").strip()
+        if link:
+            link = urljoin(feed_url, link)
+        if not title and not link:
+            raise ValueError("RSS article has no title or link")
+        if title and link:
+            return f"{title}\n{link}"
+        return title or link
+
+    def check_rss_feed(self, feed):
+        """Post up to the configured number of previously unseen articles."""
+        try:
+            entries = self.fetch_rss_entries(feed.url)
+        except Exception as e:
+            self.log.error(f"RSS {feed.url}: Could not fetch feed - {e}")
+            return
+
+        seen = self.rss_seen()
+        pending = set()
+        candidates = []
+        for entry in entries or []:
+            keys = self.rss_article_keys(entry, feed.url)
+            if not keys:
+                self.log.warning(f"RSS {feed.url}: ignoring article without identity")
+                continue
+            if seen.intersection(keys) or pending.intersection(keys):
+                continue
+            try:
+                text = self.build_rss_post(entry, feed.url)
+            except ValueError as e:
+                self.log.warning(f"RSS {feed.url}: ignoring article - {e}")
+                continue
+            pending.update(keys)
+            candidates.append((keys, text))
+
+        # Feeds are normally newest first. Select the newest unseen articles,
+        # then publish that batch oldest first for a readable timeline.
+        for keys, text in reversed(candidates[: feed.limit]):
+            try:
+                self.client.status_post(text, visibility="public")
+            except Exception as e:
+                # Leave failed articles unseen so a later check can retry them.
+                self.log.error(f"RSS {feed.url}: Could not post article - {e}")
+                continue
+            seen.update(keys)
+            if not self.save_rss_state():
+                # The in-memory set still prevents duplicates in this process;
+                # stop rather than creating a larger unpersisted backlog.
+                break
+            self.log.info(f"RSS {feed.url}: posted article")
+
+    def check_rss_feeds(self):
+        for feed in self.config.rss_feeds:
+            self.check_rss_feed(feed)
+
     def post_trending_tags_if_due(self, now: datetime = None):
         """Post the daily trending tags once the configured time has come."""
         settings = self.config.trending_tags
@@ -339,6 +470,12 @@ class Hype:
         if self.config.trending_tags:
             self.log.info(f"Schedule trending tags post {self.config.trending_tags}")
             schedule.every().minute.do(self.post_trending_tags_if_due)
+        for feed in self.config.rss_feeds:
+            self.log.info(f"Schedule RSS feed {feed}")
+            schedule.every(feed.interval).minutes.do(self.check_rss_feed, feed)
+        if self.config.rss_feeds:
+            # Check once at startup; subsequent checks use each feed's schedule.
+            self.check_rss_feeds()
         while True:
             schedule.run_pending()
             time.sleep(1)

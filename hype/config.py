@@ -1,9 +1,10 @@
 import logging
 import os.path
 from typing import List, Optional
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import yaml
-from zoneinfo import ZoneInfo
 
 
 class BotAccount:
@@ -54,6 +55,42 @@ class Account:
         return f"@{self.handle} (latest {self.limit})"
 
 
+class RSSFeed:
+    url: str
+    interval: int
+    limit: int
+
+    def __init__(self, url: str, props: Optional[dict] = None) -> None:
+        if props is None:
+            props = {}
+        if not isinstance(props, dict):
+            raise ConfigException(f"RSS feed '{url}' settings must be a mapping")
+        self.url = str(url or "").strip()
+        parsed = urlparse(self.url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ConfigException(
+                f"RSS feed '{url}' must be a valid http(s) URL"
+            )
+        self.interval = self.positive_int(
+            props.get("interval", 10), "interval", self.url
+        )
+        self.limit = self.positive_int(props.get("limit", 5), "limit", self.url)
+
+    @staticmethod
+    def positive_int(value, name: str, url: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ConfigException(
+                f"RSS feed '{url}': {name} must be a positive integer"
+            )
+        return value
+
+    def __repr__(self) -> str:
+        return (
+            f"{self.url} (every {self.interval} minutes, "
+            f"up to {self.limit} new articles)"
+        )
+
+
 class TrendingTags:
     hour: int
     minute: int
@@ -98,6 +135,7 @@ class Config:
     log_level: str = "INFO"
     subscribed_instances: List = []
     subscribed_accounts: List = []
+    rss_feeds: List[RSSFeed] = []
     # Daily post of the trending tags, None disables it
     trending_tags: Optional[TrendingTags] = None
     filtered_instances: List = []
@@ -110,6 +148,7 @@ class Config:
     ignore_no_alt_txt: bool = True
 
     def __init__(self):
+        self.rss_feeds = []
         # auth file containing login info
         auth = "/app/config/auth.yaml"
         # settings file containing subscriptions
@@ -191,6 +230,23 @@ class Config:
                     self.subscribed_accounts = [
                         Account(handle) for handle in accounts
                     ]
+
+                # Either a mapping of URL -> settings or a list of URL/settings
+                # mappings. Each feed has its own schedule and post limit.
+                feeds = config.get("rss_feeds") or []
+                if isinstance(feeds, dict):
+                    self.rss_feeds = [
+                        RSSFeed(url, props) for url, props in feeds.items()
+                    ]
+                elif isinstance(feeds, list):
+                    self.rss_feeds = [
+                        RSSFeed(item.get("url"), item)
+                        if isinstance(item, dict)
+                        else RSSFeed(item)
+                        for item in feeds
+                    ]
+                else:
+                    raise ConfigException("rss_feeds must be a mapping or a list")
 
                 self.filtered_instances = (
                     [
